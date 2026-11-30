@@ -353,4 +353,9 @@ index='<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="robots" 
 if "/" not in success:
     (OUT/"index.html").write_text(index,encoding="utf-8")
 print("Snapshot report:",json.dumps({k:v for k,v in report.items() if k not in ("failed_pages","failed_assets","rest_text_fallbacks")},ensure_ascii=False),flush=True)
-if not success: raise SystemExit("No public pages fetched; refusing to publish an empty clone.")
+if "/" not in success or "/" in page_fallbacks:
+    raise SystemExit("Homepage snapshot unavailable; keep previous live deployment.")
+if sum(p in success for p in original_paths)<1657:
+    raise SystemExit("Coverage below V2 baseline (1657 original URLs); keep previous live deployment.")
+if len(asset_cache)<20:
+    raise SystemExit("Local asset count below V2 baseline (20); keep previous live deployment.")
