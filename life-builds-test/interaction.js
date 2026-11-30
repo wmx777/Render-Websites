@@ -20,6 +20,8 @@ const tools=el("div");tools.id="lb-test-tools";tools.setAttribute("aria-label",t
 const search=el("a",t("全文搜索","Search"));search.href="/__search.html";tools.append(search);
 const journal=el("a",t("本地成长记录","Local journal"));journal.href="/__journal.html";tools.append(journal);
 const ai=el("a",t("本地 AI 祷告辅助","Local AI prayer assistant"));ai.href="/__prayer_ai.html";tools.append(ai);
+const faith=el("a",t("原有属灵测评","Original faith assessments"));faith.href="/__faith_assessments.html";tools.append(faith);
+const cloud=el("a",t("AI 后台接口测试","Cloud AI test"));cloud.href="/__prayer_cloud.html";tools.append(cloud);
 const share=button(t("分享此页","Share"),async()=>{try{if(navigator.share){await navigator.share({title:document.title,url:location.href});}else if(navigator.clipboard){await navigator.clipboard.writeText(location.href);share.textContent=t("链接已复制","Link copied");}else{window.prompt(t("复制链接","Copy link"),location.href);}}catch{}});tools.append(share);
 const orig=$('link[rel="canonical"]');if(orig){const a=el("a",t("原站完整功能","Original site"));a.href=orig.href;tools.append(a);}
 document.body.append(tools);
@@ -40,6 +42,14 @@ status.textContent="正在准备浏览器本地模型（首次可能下载模型
 session?.destroy?.();session=await model.create({expectedInputs:[{type:"text",languages:[lang]}],expectedOutputs:[{type:"text",languages:[lang]}],monitor(m){m.addEventListener("downloadprogress",event=>{status.textContent="本地模型下载 "+Math.round(event.loaded*100)+"%";});}});
 status.textContent="正在本地生成…";const prompt=(selected==="en"?"Draft a short, gentle Christian prayer in English based on the following topic. Do not invent Bible quotations or promise outcomes. Topic: ":"请依据以下主题，生成一段简短温和的基督教祷告草稿。不要捏造经文或承诺结果。主题：")+topic.value.trim();out.textContent=await session.prompt(prompt);status.textContent="已由浏览器内置模型生成，请自行核对内容。";
 }catch(err){status.textContent="本地 AI 暂不可用："+String(err.message||err).slice(0,160);}finally{submit.disabled=false;session?.destroy?.();session=null;}});
+}
+const cloudForm=$("#lb-cloud-form");
+if(cloudForm){const status=$("#lb-cloud-status"),out=$("#lb-cloud-output"),token=$("#lb-cloud-token"),topic=$("#lb-cloud-topic"),langField=$("#lb-cloud-lang"),submit=$("#lb-cloud-submit");
+cloudForm.addEventListener("submit",async e=>{e.preventDefault();out.textContent="";status.textContent="正在连接独立测试后台…";submit.disabled=true;
+try{const r=await fetch("https://life-builds-prayer-api-test.onrender.com/prayer",{method:"POST",credentials:"omit",headers:{"Content-Type":"application/json","Authorization":"Bearer "+token.value},body:JSON.stringify({topic:topic.value.trim(),language:langField.value}),signal:AbortSignal.timeout(90000)});
+const result=await r.json();if(!r.ok){status.textContent=r.status===503?"AI 后台尚未启用；请使用本地 AI。":r.status===401?"测试访问令牌不正确。":r.status===429?"已达到测试调用限制。":"后台暂不可用，请检查配置。";return;}
+out.textContent=result.prayer||"";status.textContent="已生成，请自行核对内容。";
+}catch{status.textContent="暂时无法连接后台（免费实例可能需要启动）。请使用本地 AI 或稍后重试。";}finally{submit.disabled=false;token.value="";}});
 }
 const journalForm=$("#lb-journal-form");
 if(journalForm){const key="life-builds-test-journal-v1",date=$("#lb-date"),note=$("#lb-note"),list=$("#lb-journal-list"),status=$("#lb-journal-status");let items=[];
