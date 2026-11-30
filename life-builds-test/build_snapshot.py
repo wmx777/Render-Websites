@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only, bounded public-site snapshot for a static Render test."""
 import concurrent.futures as cf
-import hashlib, html, json, os, re, threading, time
+import gzip, hashlib, html, json, os, re, threading, time
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, unquote, quote, urlunsplit
 from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
@@ -187,25 +187,32 @@ def job(e):
         target.write_text(str(s),encoding="utf-8")
         return p,e,None
     except Exception as exc:return None,e,str(exc)[:160]
-with cf.ThreadPoolExecutor(max_workers=4) as pool:
-    for p,e,error in pool.map(job,ordered):
-        if p:success[p]=e
-        else:failures.append({"url":e["url"],"reason":error})
-# Discover only explicit same-origin public, non-query feature paths on copied pages.
-feature_pattern=re.compile(r"^/(?:en|zh-hant|zh-hans|traditional|faith-assessments?|spiritual-assessments?|growth-journey|daily-verse|playlists?|prayer-generator|english-prayer|search)(?:/|$)",re.I)
+# Fetch home and key hubs first; discover explicit feature links before bulk content.
+feature_pattern=re.compile(r"^/(?:en|zh-hant|zh-hans|zh-tw|zh-cn|traditional(?:-chinese)?|faith-assessments?|spiritual-assessments?|growth-journey|daily-verse|playlists?|prayer-generator|english-prayer|search)(?:/|$)",re.I)
+feature_text=re.compile(r"信仰测评|信仰測評|属灵测评|屬靈測評|灵命成长|靈命成長|祷告生成|禱告生成|播放列表|繁體中文|繁体中文|English|faith assessment|growth journey|prayer generator|playlist",re.I)
 discovered={}
-for p,e in list(success.items())[:80]:
+def accept(result):
+    p,e,error=result
+    if p:success[p]=e
+    else:failures.append({"url":e["url"],"reason":error})
+def discover(p):
     soup=BeautifulSoup(output_path(p).read_text(encoding="utf-8"),"html.parser")
     for a in soup.select("a[href]"):
         raw=a["href"];local=cleanpath(raw)
-        if local and local not in entries and feature_pattern.search(local) and len(discovered)<40:
-            discovered.setdefault(local,{"url":raw,"title":a.get_text(" ",strip=True),"type":"public-feature"})
-for p,e in discovered.items():
-    if time.monotonic()>deadline:break
-    entries[p]=e
-    local,entry,error=job(e)
-    if local:success[local]=entry
-    else:failures.append({"url":e["url"],"reason":error})
+        if not local or local in entries or len(discovered)>=40:continue
+        if re.search(r"/(?:wp-admin|wp-json|wp-login|logout|cart|checkout|account|xmlrpc|wp-content|wp-includes|feed)(?:/|$)",local,re.I):continue
+        if "." in local.rstrip("/").rsplit("/",1)[-1]:continue
+        title=a.get_text(" ",strip=True)
+        if feature_pattern.search(local) or feature_text.search(title):
+            discovered[local]={"url":raw,"title":title,"type":"public-feature"}
+seed=[e for e in ordered if cleanpath(e["url"]) in ("/","/prayer/","/spiritual-library/")]
+for e in seed:accept(job(e))
+for p in list(success):discover(p)
+for p,e in list(discovered.items()):entries[p]=e
+seen_seeds={cleanpath(e["url"]) for e in seed}
+remainder=list(discovered.values())+[e for e in ordered if cleanpath(e["url"]) not in seen_seeds]
+with cf.ThreadPoolExecutor(max_workers=4) as pool:
+    for result in pool.map(job,remainder):accept(result)
 # Rewrite links only when the destination really exists, leaving other links on the original.
 search_rows=[]
 for p,e in success.items():
@@ -233,7 +240,8 @@ for p,e in success.items():
     target.write_text(str(soup),encoding="utf-8")
 (OUT/"__interaction.js").write_bytes((BASE/"interaction.js").read_bytes())
 (OUT/"__interaction.css").write_bytes((BASE/"interaction.css").read_bytes())
-(OUT/"__search_data.json").write_text(json.dumps(search_rows,ensure_ascii=False,separators=(",",":")),encoding="utf-8")
+(OUT/"__search_data.json.gz").write_bytes(gzip.compress(json.dumps(search_rows,ensure_ascii=False,separators=(",",":")).encode("utf-8"),compresslevel=5))
+(OUT/"__search_titles.json").write_text(json.dumps([{"path":r["path"],"title":r["title"],"text":""} for r in search_rows],ensure_ascii=False,separators=(",",":")),encoding="utf-8")
 def standalone(title,body):
     return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+html.escape(title)+'</title><link rel="stylesheet" href="/__interaction.css"></head><body><main class="lb-standalone"><p><a href="/">返回测试站首页</a></p><h1>'+html.escape(title)+'</h1>'+body+'</main><script src="/__interaction.js" defer></script></body></html>'
 (OUT/"__search.html").write_text(standalone("生命建造 · 全文搜索",'<p>搜索本次成功复制的公开网页正文。每页索引最多16,000个字符；未复制页面不在索引中。</p><form id="lb-search-form"><label for="lb-query">关键词</label><input id="lb-query" required><button>搜索</button></form><p id="lb-search-status" role="status"></p><ol id="lb-results"></ol>'),encoding="utf-8")
