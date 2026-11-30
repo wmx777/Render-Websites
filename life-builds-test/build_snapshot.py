@@ -15,7 +15,7 @@ ORIGIN="https://life-builds.com/"
 HOSTS={"life-builds.com","www.life-builds.com"}
 ASSET_HOSTS=HOSTS|{"i0.wp.com","i1.wp.com","i2.wp.com","s0.wp.com","s1.wp.com","s2.wp.com","fonts.googleapis.com","fonts.gstatic.com"}
 deadline=time.monotonic()+420
-MAX_TOTAL=180*1024*1024
+MAX_TOTAL=240*1024*1024
 lock=threading.Lock()
 used=0
 asset_cache={}
@@ -69,6 +69,7 @@ def cache_asset(raw,base):
     key=urlunsplit((p.scheme,p.netloc,p.path,p.query,""))
     with lock:
         if key in asset_cache:return asset_cache[key]
+        if key in asset_failures:return url
     dest="/__snapshot_assets/"+hashlib.sha256(key.encode()).hexdigest()[:32]+ext
     try:
         data,ctype,final=fetch(key,ASSET_HOSTS,3*1024*1024)
@@ -100,8 +101,34 @@ def snapshot(entry):
     soup=BeautifulSoup(data,"html.parser")
     if not soup.head or not soup.body:raise ValueError("missing document structure")
     if soup.select_one('form.post-password-form, input[name="post_password"]'):raise ValueError("protected page")
-    for t in soup.select("script, noscript, base, iframe, object, embed, form, input, textarea, select, button, #wpadminbar"):
+    # Restore only safe native controls. Do not execute copied WordPress scripts.
+    for t in soup.select("iframe"):
+        src=absolute(t.get("src",""),final)
+        u=urlsplit(src)
+        if u.scheme=="https" and u.hostname in ("www.youtube.com","www.youtube-nocookie.com","player.vimeo.com") and (u.path.startswith("/embed/") or u.path.startswith("/video/")):
+            t.attrs={"src":src,"title":t.get("title","Video"),"loading":"lazy","sandbox":"allow-scripts allow-same-origin allow-presentation","allowfullscreen":"","referrerpolicy":"no-referrer","style":"width:100%;aspect-ratio:16/9;border:0"}
+        else:
+            a=soup.new_tag("a",href=src if src.startswith("https://") else url)
+            a.string="在原页面查看嵌入内容 / View embedded content"
+            t.replace_with(a)
+    for t in soup.select("script, noscript, base, object, embed, form, #wpadminbar"):
         t.decompose()
+    for t in soup.select("input,textarea,select"):
+        t["disabled"]=""
+        t.attrs.pop("name",None)
+        t.attrs.pop("value",None)
+    for t in soup.select("button"):
+        t["type"]="button"
+        control=t.get("aria-controls")
+        if control and soup.find(id=control):
+            t["data-lb-toggle"]=control
+            t.attrs.pop("disabled",None)
+        else:
+            t["disabled"]=""
+    for t in soup.select("audio,video"):
+        t["controls"]=""
+        t["preload"]="none"
+        t.attrs.pop("autoplay",None)
     for t in soup.find_all("meta"):
         name=str(t.get("name","")).lower()
         if name in ("robots","googlebot","bingbot","google-site-verification","msvalidate.01") or t.has_attr("http-equiv"):t.decompose()
@@ -134,14 +161,24 @@ def snapshot(entry):
             t["href"]=href
     soup.head.append(soup.new_tag("meta",attrs={"name":"robots","content":"noindex, nofollow"}))
     soup.head.append(soup.new_tag("link",rel="canonical",href=url))
-    notice=soup.new_tag("div",attrs={"style":"padding:8px 16px;background:#fff3cd;color:#453700;font:14px/1.5 system-ui,sans-serif;text-align:center;position:relative;z-index:9999"})
-    notice.string="Render 静态测试副本 · 登录、表单及动态插件已停用"
+    for old in soup.select("#lb-test-notice, #lb-test-tools"):
+        old.decompose()
+    for old in list(soup.find_all(string=re.compile("Render 静态测试副本 · 登录、表单及动态插件已停用"))):
+        if old.parent and old.parent.name in ("div","span","p"):
+            old.extract()
+    notice=soup.new_tag("div",id="lb-test-notice")
+    notice.string="独立测试站 · 部分动态功能仍需原站 / Independent test site"
     a=soup.new_tag("a",href=url);a.string=" | 查看原站";notice.append(a);soup.body.insert(0,notice)
+    soup.head.append(soup.new_tag("link",rel="stylesheet",href="/__interaction.css"))
+    soup.body.append(soup.new_tag("script",src="/__interaction.js",defer=True))
     return soup
 success={}
 failures=[]
 # Homepage first, then bounded parallel fetches. No credentials or write requests.
-ordered=[entries["/"]]+[e for p,e in entries.items() if p!="/"]
+def priority(item):
+    p,e=item
+    return (0 if p=="/" else 1 if p in ("/prayer/","/spiritual-library/") or re.search(r"/(en|zh-hant|search|assessment|growth|playlist|prayer-generator|faith-assessments)(/|$)",p) else 2 if e.get("type")=="page" else 3)
+ordered=[e for p,e in sorted(entries.items(),key=priority)]
 def job(e):
     try:
         if time.monotonic()>deadline:raise ValueError("build time budget exceeded")
@@ -154,7 +191,23 @@ with cf.ThreadPoolExecutor(max_workers=4) as pool:
     for p,e,error in pool.map(job,ordered):
         if p:success[p]=e
         else:failures.append({"url":e["url"],"reason":error})
+# Discover only explicit same-origin public, non-query feature paths on copied pages.
+feature_pattern=re.compile(r"^/(?:en|zh-hant|zh-hans|traditional|faith-assessments?|spiritual-assessments?|growth-journey|daily-verse|playlists?|prayer-generator|english-prayer|search)(?:/|$)",re.I)
+discovered={}
+for p,e in list(success.items())[:80]:
+    soup=BeautifulSoup(output_path(p).read_text(encoding="utf-8"),"html.parser")
+    for a in soup.select("a[href]"):
+        raw=a["href"];local=cleanpath(raw)
+        if local and local not in entries and feature_pattern.search(local) and len(discovered)<40:
+            discovered.setdefault(local,{"url":raw,"title":a.get_text(" ",strip=True),"type":"public-feature"})
+for p,e in discovered.items():
+    if time.monotonic()>deadline:break
+    entries[p]=e
+    local,entry,error=job(e)
+    if local:success[local]=entry
+    else:failures.append({"url":e["url"],"reason":error})
 # Rewrite links only when the destination really exists, leaving other links on the original.
+search_rows=[]
 for p,e in success.items():
     target=output_path(p)
     soup=BeautifulSoup(target.read_text(encoding="utf-8"),"html.parser")
@@ -164,8 +217,28 @@ for p,e in success.items():
         parsed=urlsplit(href)
         local=cleanpath(href)
         if local in success:a["href"]=local+("#"+parsed.fragment if parsed.fragment else "")
+    # Index actual copied text, excluding site chrome, controls and scripts.
+    main=soup.select_one("main, article, .entry-content, .wp-block-post-content") or soup.body
+    for chrome in main.select("nav,header,footer,script,style,#lb-test-notice"):
+        chrome.decompose()
+    body=re.sub(r"\s+"," ",main.get_text(" ",strip=True))[:16000]
+    search_rows.append({"path":p,"title":str(e.get("title","")),"text":body})
+    # Reparse original for output so indexing does not remove visible site elements.
+    soup=BeautifulSoup(target.read_text(encoding="utf-8"),"html.parser")
+    for a in soup.select("a[href],area[href]"):
+        href=a["href"]
+        if a.get_text(strip=True)=="| 查看原站":continue
+        parsed=urlsplit(href);local=cleanpath(href)
+        if local in success:a["href"]=local+("#"+parsed.fragment if parsed.fragment else "")
     target.write_text(str(soup),encoding="utf-8")
-report={"expected_urls":len(entries),"copied_urls":len(success),"failed_urls":len(failures),"local_assets":len(asset_cache),"unmirrored_asset_attempts":len(asset_failures),"download_bytes":used,"failed_pages":failures,"limitations":"Public anonymous HTML only; scripts, forms, embeds, server-side features removed; large media and some CSS dependencies reference original URLs."}
+(OUT/"__interaction.js").write_bytes((BASE/"interaction.js").read_bytes())
+(OUT/"__interaction.css").write_bytes((BASE/"interaction.css").read_bytes())
+(OUT/"__search_data.json").write_text(json.dumps(search_rows,ensure_ascii=False,separators=(",",":")),encoding="utf-8")
+def standalone(title,body):
+    return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+html.escape(title)+'</title><link rel="stylesheet" href="/__interaction.css"></head><body><main class="lb-standalone"><p><a href="/">返回测试站首页</a></p><h1>'+html.escape(title)+'</h1>'+body+'</main><script src="/__interaction.js" defer></script></body></html>'
+(OUT/"__search.html").write_text(standalone("生命建造 · 全文搜索",'<p>搜索本次成功复制的公开网页正文。每页索引最多16,000个字符；未复制页面不在索引中。</p><form id="lb-search-form"><label for="lb-query">关键词</label><input id="lb-query" required><button>搜索</button></form><p id="lb-search-status" role="status"></p><ol id="lb-results"></ol>'),encoding="utf-8")
+(OUT/"__journal.html").write_text(standalone("生命建造 · 本地灵命成长记录",'<p>这是独立测试版的本地记录工具，不是原插件的完全复制。内容只存在当前浏览器，不发送给服务器。请勿在共享设备保存敏感信息。</p><form id="lb-journal-form"><label for="lb-date">日期</label><input id="lb-date" type="date" required><label for="lb-note">经文、反思与祷告记录</label><textarea id="lb-note" rows="8" maxlength="10000" required></textarea><button>保存</button></form><p id="lb-journal-status" role="status"></p><button id="lb-journal-export" type="button">导出我的记录</button><ul id="lb-journal-list"></ul>'),encoding="utf-8")
+report={"expected_urls":len(entries),"copied_urls":len(success),"failed_urls":len(failures),"local_assets":len(asset_cache),"unmirrored_asset_attempts":len(asset_failures),"download_bytes":used,"failed_pages":failures,"search_indexed":len(search_rows),"discovered_feature_routes":len(discovered),"limitations":"Independent test interactions only; original WordPress scripts, forms and server-side features disabled; allowlisted video embeds and native media restored; AI, exact quizzes and private features not restored; large media and some CSS dependencies reference original URLs."}
 (OUT/"__snapshot_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
 (OUT/"robots.txt").write_text("User-agent: *\nAllow: /\n",encoding="utf-8")
 # A report/searchable inventory is useful even if the source denies the build.
