@@ -265,6 +265,7 @@ if(!reduced)document.addEventListener('pointerdown',e=>{const el=e.target.closes
 """,encoding="utf-8")
 ICON={
 "church":'<path d="M12 2v5M9 4.5h6M3 21v-9l9-6 9 6v9H3zM10 21v-5h4v5"/><path d="M6 14h1m10 0h1"/>',
+"menu":'<path d="M4 6h16M4 12h16M4 18h16"/>',
 "search":'<circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/>',
 "theme":'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>',
 "calendar":'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-13 5h2m4 0h2m-8 3h2"/>',
@@ -321,3 +322,111 @@ platinum={"platinum_pages":platinum_pages,"svg_icons_added":icons,"editorial_car
 (DESIGN/"platinum-report.json").write_text(json.dumps(platinum,ensure_ascii=False,indent=2),encoding="utf-8")
 print("CGCI_PLATINUM_REPORT",json.dumps(platinum),flush=True)
 if platinum_pages != changed:raise RuntimeError("Platinum page coverage mismatch")
+
+# The mirrored theme relies on dynamically loaded WordPress menu scripts.
+# Provide independent, native disclosures on touch-sized layouts instead.
+(DESIGN/"mobile-menu.css").write_text(r"""
+.cgci-modern .cg-mobile-menu{display:none}
+@media(max-width:1200px){
+  .cgci-modern.cg-has-portable-menu :is(#menu-icon-top,#menu-icon,#top-nav-mobile-menu,#mobile-menu){display:none!important}
+  .cgci-modern .cg-mobile-menu{
+    display:block;position:relative;background:var(--metal-panel);color:var(--metal-ink);
+    border-bottom:1px solid var(--metal-line);font:500 16px/1.5 var(--metal-font)
+  }
+  .cg-mobile-menu *{box-sizing:border-box}
+  .cg-mobile-menu :is(summary,a){
+    display:flex;align-items:center;gap:12px;min-height:44px;padding:10px 16px;
+    color:var(--metal-ink)!important;text-decoration:none;overflow-wrap:anywhere
+  }
+  .cg-mobile-menu > summary{
+    list-style:none;justify-content:space-between;font-weight:650;
+    padding-inline:clamp(16px,5vw,88px);border-bottom:1px solid transparent
+  }
+  .cg-mobile-menu > summary span{flex:1}
+  .cg-mobile-menu > summary::-webkit-details-marker,
+  .cg-mobile-menu details > summary::-webkit-details-marker{display:none}
+  .cg-mobile-menu[open] > summary{border-color:var(--metal-line)}
+  .cg-mobile-menu summary{cursor:pointer;list-style:none}
+  .cg-mobile-menu summary::after{
+    content:"";width:8px;height:8px;flex:none;margin-inline:2px 6px;
+    border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)
+  }
+  .cg-mobile-menu details[open] > summary::after,
+  .cg-mobile-menu[open] > summary::after{transform:rotate(225deg)}
+  .cg-mobile-menu nav{max-width:760px;margin:auto;padding:8px 12px 12px}
+  .cg-mobile-menu nav ul{list-style:none;margin:0;padding:0}
+  .cg-mobile-menu nav li{margin:0;padding:0}
+  .cg-mobile-menu nav > ul > li + li{border-top:1px solid var(--metal-line)}
+  .cg-mobile-menu nav ul ul{padding-inline-start:18px;border-inline-start:1px solid var(--metal-line)}
+  .cg-mobile-menu nav details > summary{justify-content:space-between}
+  .cg-mobile-menu a[aria-current="page"]{font-weight:700;color:var(--metal-accent)!important}
+  .cg-mobile-menu :is(summary,a):focus-visible{outline:2px solid var(--metal-accent);outline-offset:-2px;border-radius:4px}
+  .cg-mobile-menu :is(summary,a):active{background:#8495a32b}
+  .cg-mobile-menu nav h2{margin:14px 16px 2px;font:650 13px/1.5 var(--metal-font)}
+  .cg-mobile-menu .cg-mobile-languages{display:flex;flex-wrap:wrap}
+}
+""",encoding="utf-8")
+menu_labels={
+    "en":("Menu","Main navigation","Language"),
+    "zh_cn":("菜单","主导航","语言"),
+    "zh":("選單","主導覽","語言")
+}
+def mobile_link(soup, original, label):
+    target=original.get("href","").strip()
+    if not target or target == "#" or target.lower().startswith("javascript:"):
+        return None
+    attrs={k:original[k] for k in ("target","rel","hreflang","aria-current","download") if original.has_attr(k)}
+    a=soup.new_tag("a",href=target,attrs=attrs)
+    a.string=label
+    return a
+
+def mobile_list(soup, source):
+    out=soup.new_tag("ul")
+    for item in source.find_all("li",recursive=False):
+        anchor=item.find("a",recursive=False)
+        if not anchor:continue
+        name=anchor.get_text(" ",strip=True)
+        if not name:continue
+        sub=item.find("ul",recursive=False)
+        nested=mobile_list(soup,sub) if sub else None
+        link=mobile_link(soup,anchor,name)
+        if nested is None or not nested.contents:
+            if link:
+                li=soup.new_tag("li");li.append(link);out.append(li)
+            continue
+        li=soup.new_tag("li")
+        disclosure=soup.new_tag("details")
+        summary=soup.new_tag("summary");summary.string=name;disclosure.append(summary)
+        # Some parent items also have a real destination. Preserve it as a link.
+        if link:
+            landing=soup.new_tag("li");landing.append(link);nested.insert(0,landing)
+        disclosure.append(nested);li.append(disclosure);out.append(li)
+    return out
+
+mobile_pages=0
+for f in files:
+    soup=BeautifulSoup(f.read_text(encoding="utf-8"),"html.parser")
+    utility=soup.select_one(".cg-utility")
+    source=soup.select_one("#top-nav")
+    if not utility or not source:continue
+    links=mobile_list(soup,source)
+    if not links.contents:continue
+    label,navlabel,language=menu_labels[soup.body["data-cg-lang"]]
+    root=soup.new_tag("details",attrs={"class":"cg-mobile-menu"})
+    summary=soup.new_tag("summary")
+    summary.append(ico("menu"))
+    name=soup.new_tag("span");name.string=label;summary.append(name)
+    root.append(summary)
+    nav=soup.new_tag("nav",attrs={"aria-label":navlabel});nav.append(links)
+    lang_source=soup.select_one("#main-nav")
+    if lang_source:
+        langs=mobile_list(soup,lang_source)
+        if langs.contents:
+            h=soup.new_tag("h2");h.string=language;nav.append(h)
+            langs["class"]=["cg-mobile-languages"];nav.append(langs)
+    root.append(nav);utility.insert_after(root)
+    soup.body["class"].append("cg-has-portable-menu")
+    soup.head.append(soup.new_tag("link",rel="stylesheet",href="/cgci-modern/mobile-menu.css"))
+    f.write_text(str(soup),encoding="utf-8");mobile_pages+=1
+print("CGCI_MOBILE_MENU_PAGES",mobile_pages,flush=True)
+if not mobile_pages:raise RuntimeError("No mobile navigation was generated")
