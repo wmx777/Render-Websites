@@ -12,14 +12,23 @@ OUT=BASE/"public"
 OUT.mkdir(exist_ok=True)
 manifest=json.loads((BASE/"manifest.json").read_text(encoding="utf-8"))
 ORIGIN="https://life-builds.com/"
-HOSTS={"life-builds.com","www.life-builds.com"}
-ASSET_HOSTS=HOSTS|{"i0.wp.com","i1.wp.com","i2.wp.com","s0.wp.com","s1.wp.com","s2.wp.com","fonts.googleapis.com","fonts.gstatic.com"}
-deadline=time.monotonic()+420
-MAX_TOTAL=240*1024*1024
+HOSTS={"life-builds.com","www.life-builds.com","lifebuilds.wordpress.com"}
+ASSET_HOSTS=HOSTS|{"i0.wp.com","i1.wp.com","i2.wp.com","s0.wp.com","s1.wp.com","s2.wp.com","fonts.googleapis.com","fonts.gstatic.com","lifebuilds.files.wordpress.com"}
+deadline=time.monotonic()+455
+page_deadline=deadline-55
+MAX_TOTAL=300*1024*1024
+MAX_ASSET_BYTES=55*1024*1024
+asset_bytes=0
 lock=threading.Lock()
 used=0
 asset_cache={}
-asset_failures=set()
+asset_failures={}
+asset_candidates={}
+asset_lock=threading.Lock()
+page_fallbacks={}
+redirected_pages={}
+page_errors={}
+original_count=len(manifest["entries"])
 def valid(url,hosts):
     p=urlsplit(url)
     return p.scheme=="https" and p.hostname in hosts and not p.username and not p.password and p.port in (None,443)
@@ -29,17 +38,25 @@ class Redirect(HTTPRedirectHandler):
             raise ValueError("redirect outside allowed hosts")
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 def fetch(url,hosts,limit):
-    global used
+    global used, asset_bytes
     if not valid(url,hosts) or time.monotonic()>deadline:
         raise ValueError("URL or build budget")
-    req=Request(url,headers={"User-Agent":"LifeBuilds-Owner-Test-Snapshot/1.0","Accept":"*/*"})
+    req=Request(url,headers={"User-Agent":"LifeBuilds-Owner-Test-Snapshot/1.0","Accept":"*/*","Accept-Encoding":"gzip"})
     with build_opener(Redirect()).open(req,timeout=12) as res:
         if not valid(res.geturl(),hosts):
             raise ValueError("redirect outside source")
         data=res.read(limit+1)
         if len(data)>limit: raise ValueError("resource too large")
+        if res.headers.get("Content-Encoding","").lower()=="gzip":
+            import io
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+                data=gz.read(limit+1)
+            if len(data)>limit:raise ValueError("decompressed resource too large")
         with lock:
             if used+len(data)>MAX_TOTAL: raise ValueError("snapshot byte budget")
+            if hosts is ASSET_HOSTS:
+                if asset_bytes+len(data)>MAX_ASSET_BYTES:raise ValueError("asset byte budget")
+                asset_bytes+=len(data)
             used+=len(data)
         return data,res.headers.get_content_type(),res.geturl()
 def cleanpath(url):
@@ -53,51 +70,66 @@ def output_path(path):
     return OUT.joinpath(*parts,"index.html")
 entries={cleanpath(e["url"]):e for e in manifest["entries"] if cleanpath(e["url"])}
 entries.setdefault("/",{"url":ORIGIN,"title":"生命建造","type":"home"})
+original_paths=set(entries)
+for route,title in [("/resource/gifts/","属灵测试题"),("/growth-journey/","成长历程"),("/daily-verse/","每日金句"),("/en/","English")]:
+    entries.setdefault(route,{"url":urljoin(ORIGIN,route),"title":title,"type":"public-feature"})
 def absolute(raw,base):
     if not raw:return raw
     raw=str(raw).strip()
     if raw.startswith(("#","data:","mailto:","tel:")):return raw
     url=urljoin(base,raw)
     return url if urlsplit(url).scheme in ("http","https") else ""
-def cache_asset(raw,base):
+def cache_asset(raw,base,hint=""):
+    """Register public assets during page copying, download in a separate pass."""
     url=absolute(raw,base)
     if not url or url.startswith(("data:","#")) or not valid(url,ASSET_HOSTS):return url
-    p=urlsplit(url); ext=Path(p.path).suffix.lower()
-    if ext not in (".css",".jpg",".jpeg",".png",".webp",".gif",".svg",".ico",".woff",".woff2",".ttf",".otf",".avif",".pdf",".mp3",".mp4",".ogg",".wav",".m4a"):return url
-    if ext in (".pdf",".mp3",".mp4",".ogg",".wav",".m4a"):return url
-    if ext==".svg":return url # avoid active SVG on test origin
+    p=urlsplit(url)
+    ext=Path(p.path).suffix.lower()
+    allowed={".css",".jpg",".jpeg",".png",".webp",".gif",".ico",".woff",".woff2",".ttf",".otf",".avif"}
+    if ext not in allowed and hint!="css":return url
     key=urlunsplit((p.scheme,p.netloc,p.path,p.query,""))
-    with lock:
-        if key in asset_cache:return asset_cache[key]
-        if key in asset_failures:return url
-    dest="/__snapshot_assets/"+hashlib.sha256(key.encode()).hexdigest()[:32]+ext
+    # Reject potentially sensitive query parameters, administrative paths, and executable files.
+    if re.search(r"(?i)(?:token|nonce|auth|secret|signature|key)=",p.query) or re.search(r"/(?:wp-admin|wp-json|wp-login)(?:/|$)",p.path):return url
+    if hint=="css":ext=".css"
+    with lock:asset_candidates.setdefault(key,ext)
+    return url
+def mirror_asset(item):
+    key,ext=item
+    if time.monotonic()>deadline-15:return key,None,"asset time budget"
     try:
-        data,ctype,final=fetch(key,ASSET_HOSTS,3*1024*1024)
+        data,ctype,final=fetch(key,ASSET_HOSTS,5*1024*1024)
         if ext==".css":
-            if ctype!="text/css":raise ValueError("not stylesheet")
+            if ctype!="text/css":raise ValueError("unexpected CSS MIME "+ctype)
             data=rewrite_css(data.decode("utf-8","replace"),final).encode()
-        elif not (ctype.startswith("image/") or ctype.startswith("font/") or ctype in ("application/octet-stream","application/font-woff","application/x-font-ttf")):
-            raise ValueError("unexpected asset type")
+        elif ctype in ("image/svg+xml","text/html","application/xhtml+xml","application/javascript","text/javascript"):
+            raise ValueError("unsafe MIME "+ctype)
+        elif not (ctype.startswith("image/") or ctype.startswith("font/") or ctype in ("application/octet-stream","application/font-woff","application/x-font-ttf","application/vnd.ms-fontobject")):
+            raise ValueError("unexpected asset MIME "+ctype)
+        dest="/__snapshot_assets/"+hashlib.sha256(key.encode()).hexdigest()[:32]+ext
         target=OUT/dest.lstrip("/")
         target.parent.mkdir(exist_ok=True)
         target.write_bytes(data)
-        with lock:asset_cache[key]=dest
-        return dest
-    except Exception:
-        with lock:asset_failures.add(key)
-        return url
+        return key,dest,None
+    except Exception as exc:return key,None,str(exc)[:180]
 def rewrite_css(css,base):
-    # Keep CSS fidelity, resolve relative paths; nested resources stay on origin.
     def repl(m):
         u=m.group(2).strip()
-        return 'url("'+absolute(u,base).replace('"','%22')+'")'
-    return re.sub(r"url\(\s*(['\"]?)(.*?)\1\s*\)",repl,css,flags=re.I)
+        return 'url("'+cache_asset(u,base).replace('"','%22')+'")'
+    css=re.sub(r"url\(\s*(['\"]?)(.*?)\1\s*\)",repl,css,flags=re.I)
+    def import_repl(m):
+        return '@import "'+cache_asset(m.group(2),base,"css").replace('"','%22')+'"'
+    return re.sub(r"@import\s+(['\"])(.*?)\1",import_repl,css,flags=re.I)
+def local_asset(raw):
+    p=urlsplit(str(raw))
+    key=urlunsplit((p.scheme,p.netloc,p.path,p.query,""))
+    return asset_cache.get(key,raw)
 def snapshot(entry):
     url=entry["url"]
     data,ctype,final=fetch(url,HOSTS,4*1024*1024)
     if ctype not in ("text/html","application/xhtml+xml"):raise ValueError("not HTML")
     expected=cleanpath(url)
-    if cleanpath(final)!=expected:raise ValueError("unexpected redirect")
+    if cleanpath(final)!=expected:
+        raise ValueError("unexpected redirect to "+final)
     soup=BeautifulSoup(data,"html.parser")
     if not soup.head or not soup.body:raise ValueError("missing document structure")
     if soup.select_one('form.post-password-form, input[name="post_password"]'):raise ValueError("protected page")
@@ -135,7 +167,7 @@ def snapshot(entry):
     for t in soup.find_all("link"):
         rel=t.get("rel",[])
         if "canonical" in rel or any(x in rel for x in ("pingback","preconnect","dns-prefetch","alternate","prefetch","prerender","modulepreload")):t.decompose()
-        elif "stylesheet" in rel and t.get("href"):t["href"]=cache_asset(t["href"],final);t.attrs.pop("integrity",None)
+        elif "stylesheet" in rel and t.get("href"):t["href"]=cache_asset(t["href"],final,"css");t.attrs.pop("integrity",None)
         elif t.get("href"):t["href"]=absolute(t["href"],final)
     for t in soup.find_all(True):
         for attr in list(t.attrs):
@@ -177,11 +209,11 @@ failures=[]
 # Homepage first, then bounded parallel fetches. No credentials or write requests.
 def priority(item):
     p,e=item
-    return (0 if p=="/" else 1 if p in ("/prayer/","/spiritual-library/") or re.search(r"/(en|zh-hant|search|assessment|growth|playlist|prayer-generator|faith-assessments)(/|$)",p) else 2 if e.get("type")=="page" else 3)
+    return (0 if p=="/" else 1 if p in ("/prayer/","/spiritual-library/","/resource/gifts/","/growth-journey/","/daily-verse/","/en/") or re.search(r"/(en|zh-hant|search|assessment|growth|playlist|prayer-generator|faith-assessments)(/|$)",p) else 2 if e.get("type")=="page" else 3)
 ordered=[e for p,e in sorted(entries.items(),key=priority)]
 def job(e):
     try:
-        if time.monotonic()>deadline:raise ValueError("build time budget exceeded")
+        if time.monotonic()>page_deadline:raise ValueError("page time budget exceeded")
         p=cleanpath(e["url"]);s=snapshot(e)
         target=output_path(p);target.parent.mkdir(parents=True,exist_ok=True)
         target.write_text(str(s),encoding="utf-8")
@@ -205,7 +237,7 @@ def discover(p):
         title=a.get_text(" ",strip=True)
         if feature_pattern.search(local) or feature_text.search(title):
             discovered[local]={"url":raw,"title":title,"type":"public-feature"}
-seed=[e for e in ordered if cleanpath(e["url"]) in ("/","/prayer/","/spiritual-library/")]
+seed=[e for e in ordered if cleanpath(e["url"]) in ("/","/prayer/","/spiritual-library/","/resource/gifts/","/growth-journey/","/daily-verse/","/en/")]
 for e in seed:accept(job(e))
 for p in list(success):discover(p)
 for p,e in list(discovered.items()):entries[p]=e
@@ -213,6 +245,61 @@ seen_seeds={cleanpath(e["url"]) for e in seed}
 remainder=list(discovered.values())+[e for e in ordered if cleanpath(e["url"]) not in seen_seeds]
 with cf.ThreadPoolExecutor(max_workers=4) as pool:
     for result in pool.map(job,remainder):accept(result)
+# Retry failed page URLs once within a separate reserve, then attempt public REST text fallback.
+# Only published, unprotected records with matching IDs and canonical paths are eligible.
+by_url={e["url"]:e for e in entries.values()}
+retry=list(failures)
+failures.clear()
+for err in retry:
+    e=by_url.get(err["url"])
+    if not e or time.monotonic()>deadline-45:
+        failures.append(err);continue
+    try:
+        p=cleanpath(e["url"]);s=snapshot(e)
+        target=output_path(p);target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_text(str(s),encoding="utf-8");success[p]=e
+        continue
+    except Exception as exc:
+        reason=str(exc)[:180]
+    if e.get("type") not in ("page","post") or not isinstance(e.get("id"),int):
+        failures.append({"url":e["url"],"reason":reason});continue
+    try:
+        kind="pages" if e["type"]=="page" else "posts"
+        api=urljoin(ORIGIN,"/wp-json/wp/v2/"+kind+"/"+str(e["id"])+"?_fields=id,link,status,content,title")
+        raw,ctype,_=fetch(api,HOSTS,4*1024*1024)
+        if ctype!="application/json":raise ValueError("REST did not return JSON")
+        record=json.loads(raw);content=record.get("content",{})
+        if record.get("id")!=e["id"] or record.get("status")!="publish" or content.get("protected") or cleanpath(record.get("link",""))!=p:raise ValueError("REST identity/publication mismatch")
+        if not content.get("rendered","").strip():raise ValueError("REST body empty")
+        body=BeautifulSoup(content["rendered"],"html.parser")
+        for t in body.select("script,iframe,object,embed,form,base,meta,link,svg,input,textarea,select,button"):t.decompose()
+        for t in body.find_all(True):
+            for attr in list(t.attrs):
+                if attr.lower().startswith("on") or attr.lower() in ("srcdoc","action","formaction","ping","nonce","style"):del t.attrs[attr]
+            for attr in ("href","src","poster"):
+                if t.get(attr):t[attr]=cache_asset(t[attr],e["url"]) if attr!="href" else absolute(t[attr],e["url"])
+        title=html.escape(str(e.get("title","")))
+        target=output_path(p);target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_text('<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+title+'</title><link rel="canonical" href="'+html.escape(e["url"],quote=True)+'"><link rel="stylesheet" href="/__interaction.css"></head><body><main class="lb-standalone"><p><a href="/">测试站首页</a></p><p>原文正文备用副本 · 原主题样式未完整复制</p><h1>'+title+'</h1>'+str(body)+'</main><script src="/__interaction.js" defer></script></body></html>',encoding="utf-8")
+        success[p]=e;page_fallbacks[p]=reason
+    except Exception as exc:
+        failures.append({"url":e["url"],"reason":reason,"fallback_error":str(exc)[:180]})
+# Mirror collected styles and images separately, with bounded retries and CSS dependencies.
+for batch_number in range(3):
+    pending=[(k,v) for k,v in asset_candidates.items() if k not in asset_cache and k not in asset_failures]
+    pending.sort(key=lambda i:(i[1]!=".css",i[0]))
+    if not pending or time.monotonic()>deadline-15:break
+    with cf.ThreadPoolExecutor(max_workers=4) as pool:
+        for key,dest,error in pool.map(mirror_asset,pending[:350]):
+            if dest:asset_cache[key]=dest
+            else:asset_failures[key]=error
+for key in asset_candidates:
+    if key not in asset_cache and key not in asset_failures:asset_failures[key]="not reached within asset budget"
+for file in (OUT/"__snapshot_assets").glob("*.css"):
+    css=file.read_text(encoding="utf-8")
+    for url,dest in asset_cache.items():
+        if url in css:css=css.replace(url,dest)
+    file.write_text(css,encoding="utf-8")
 # Rewrite links only when the destination really exists, leaving other links on the original.
 search_rows=[]
 for p,e in success.items():
@@ -237,6 +324,13 @@ for p,e in success.items():
         if a.get_text(strip=True)=="| 查看原站":continue
         parsed=urlsplit(href);local=cleanpath(href)
         if local in success:a["href"]=local+("#"+parsed.fragment if parsed.fragment else "")
+    for t in soup.find_all(True):
+        for attr in ("src","poster","data-src","data-lazy-src","href"):
+            if t.get(attr):t[attr]=local_asset(t[attr])
+        if t.has_attr("style"):
+            t["style"]=re.sub(r'url\("([^"]+)"\)',lambda m:'url("'+str(local_asset(m.group(1)))+'")',t["style"])
+        if t.name=="style" and t.string:
+            t.string.replace_with(re.sub(r'url\("([^"]+)"\)',lambda m:'url("'+str(local_asset(m.group(1)))+'")',str(t.string)))
     target.write_text(str(soup),encoding="utf-8")
 (OUT/"__interaction.js").write_bytes((BASE/"interaction.js").read_bytes())
 (OUT/"__interaction.css").write_bytes((BASE/"interaction.css").read_bytes())
@@ -247,7 +341,7 @@ def standalone(title,body):
 (OUT/"__search.html").write_text(standalone("生命建造 · 全文搜索",'<p>搜索本次成功复制的公开网页正文。每页索引最多16,000个字符；未复制页面不在索引中。</p><form id="lb-search-form"><label for="lb-query">关键词</label><input id="lb-query" required><button>搜索</button></form><p id="lb-search-status" role="status"></p><ol id="lb-results"></ol>'),encoding="utf-8")
 (OUT/"__journal.html").write_text(standalone("生命建造 · 本地灵命成长记录",'<p>这是独立测试版的本地记录工具，不是原插件的完全复制。内容只存在当前浏览器，不发送给服务器。请勿在共享设备保存敏感信息。</p><form id="lb-journal-form"><label for="lb-date">日期</label><input id="lb-date" type="date" required><label for="lb-note">经文、反思与祷告记录</label><textarea id="lb-note" rows="8" maxlength="10000" required></textarea><button>保存</button></form><p id="lb-journal-status" role="status"></p><button id="lb-journal-export" type="button">导出我的记录</button><ul id="lb-journal-list"></ul>'),encoding="utf-8")
 (OUT/"__prayer_ai.html").write_text(standalone("生命建造 · 本地 AI 祷告辅助",'<p>独立实验功能，不是原站 Groq 祷告插件。只有支持内置语言模型的浏览器和设备才能使用；首次可能需要下载模型。不会调用收费 API，不将祷告主题发送到本网站后台。</p><form id="lb-ai-form"><label for="lb-ai-language">语言</label><select id="lb-ai-language"><option value="zh">中文</option><option value="en">English</option></select><label for="lb-ai-topic">祷告主题</label><textarea id="lb-ai-topic" rows="5" maxlength="2000" required></textarea><button id="lb-ai-submit">使用本地 AI 生成</button></form><p id="lb-ai-status" role="status"></p><pre id="lb-ai-output" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>'),encoding="utf-8")
-report={"expected_urls":len(entries),"copied_urls":len(success),"failed_urls":len(failures),"local_assets":len(asset_cache),"unmirrored_asset_attempts":len(asset_failures),"download_bytes":used,"failed_pages":failures,"search_indexed":len(search_rows),"discovered_feature_routes":len(discovered),"limitations":"Independent test interactions only; original WordPress scripts, forms and server-side features disabled; allowlisted video embeds and native media restored; AI, exact quizzes and private features not restored; large media and some CSS dependencies reference original URLs."}
+report={"expected_urls":len(entries),"copied_urls":len(success),"failed_urls":len(failures),"local_assets":len(asset_cache),"unmirrored_asset_attempts":len(asset_failures),"asset_candidates":len(asset_candidates),"asset_bytes":asset_bytes,"failed_assets":[{"url":k,"reason":v} for k,v in asset_failures.items()],"original_manifest_urls":len(original_paths),"original_manifest_copied":sum(p in success for p in original_paths),"rest_text_fallbacks":page_fallbacks,"download_bytes":used,"failed_pages":failures,"search_indexed":len(search_rows),"discovered_feature_routes":len(discovered),"limitations":"Independent test interactions only; original WordPress scripts, forms and server-side features disabled; allowlisted video embeds and native media restored; AI, exact quizzes and private features not restored; large media and some CSS dependencies reference original URLs."}
 (OUT/"__snapshot_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
 (OUT/"robots.txt").write_text("User-agent: *\nAllow: /\n",encoding="utf-8")
 # A report/searchable inventory is useful even if the source denies the build.
@@ -256,5 +350,5 @@ index='<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="robots" 
 (OUT/"__snapshot_index.html").write_text(index,encoding="utf-8")
 if "/" not in success:
     (OUT/"index.html").write_text(index,encoding="utf-8")
-print("Snapshot report:",json.dumps({k:v for k,v in report.items() if k!="failed_pages"},ensure_ascii=False),flush=True)
+print("Snapshot report:",json.dumps({k:v for k,v in report.items() if k not in ("failed_pages","failed_assets","rest_text_fallbacks")},ensure_ascii=False),flush=True)
 if not success: raise SystemExit("No public pages fetched; refusing to publish an empty clone.")
